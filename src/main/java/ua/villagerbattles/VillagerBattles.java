@@ -23,6 +23,9 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.commands.arguments.EntityAnchorArgument;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -48,7 +51,11 @@ import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
 public class VillagerBattles implements ModInitializer {
@@ -108,6 +115,15 @@ public class VillagerBattles implements ModInitializer {
 
     @Override
     public void onInitialize() {
+        // вимикаємо прогрес RCT: до завантаження конфігу і ще раз після (на випадок, якщо файл щойно створився)
+        ServerLifecycleEvents.SERVER_STARTING.register(VillagerBattles::disableRctProgress);
+        ServerLifecycleEvents.SERVER_STARTED.register(VillagerBattles::disableRctProgress);
+        // гравцям, які вже мають прогрес, вмикаємо вільний режим
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> server.execute(() ->
+                server.getCommands().performPrefixedCommand(
+                        server.createCommandSourceStack().withSuppressedOutput(),
+                        "rctmod player set series freeroam " + handler.player.getScoreboardName())));
+
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             fights.clear();
             pets.clear();
@@ -184,6 +200,53 @@ public class VillagerBattles implements ModInitializer {
         ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
             if (entity instanceof Mob mob && entity.getTags().contains(FROZEN_TAG)) unfreeze(mob);
         });
+    }
+
+    /** Виставляє в конфігах RCT значення, які вимикають стелю рівнів, серії та появу тренерів. */
+    private static void disableRctProgress(MinecraftServer server) {
+        Map<String, String> wanted = new LinkedHashMap<>();
+        wanted.put("initialLevelCap", "100");
+        wanted.put("allowOverLeveling", "true");
+        wanted.put("initialSeries", "\"freeroam\"");
+        wanted.put("freeroamRequiresCompletedSeries", "false");
+        wanted.put("globalSpawnChance", "0.0");
+        wanted.put("globalSpawnChanceMinimum", "0.0");
+        wanted.put("maxTrainersPerPlayer", "0");
+        wanted.put("maxTrainersTotal", "0");
+        wanted.put("spawnTrainerAssociation", "false");
+        wanted.put("forceBattleOnSight", "false");
+
+        for (Path file : List.of(FabricLoader.getInstance().getConfigDir().resolve("rctmod-server.toml"),
+                server.getWorldPath(LevelResource.ROOT).resolve("serverconfig/rctmod-server.toml"))) {
+            if (!Files.exists(file)) continue;
+            try {
+                String old = Files.readString(file, StandardCharsets.UTF_8);
+                String text = old;
+                for (var entry : wanted.entrySet()) {
+                    text = text.replaceAll("(?m)^([ \\t]*" + entry.getKey() + "[ \\t]*=[ \\t]*)[^\r\n]*",
+                            "$1" + entry.getValue());
+                }
+                if (!text.equals(old)) {
+                    Files.writeString(file, text, StandardCharsets.UTF_8);
+                    LOG.info("Прогрес RCT вимкнено у {}", file);
+                }
+            } catch (IOException e) {
+                LOG.warn("Не вдалося змінити {}", file, e);
+            }
+        }
+    }
+
+    /** Картка тренера без прогресу не потрібна: прибираємо її з інвентарів. */
+    private static void removeTrainerCards(MinecraftServer server) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            var inventory = player.getInventory();
+            for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+                ItemStack stack = inventory.getItem(slot);
+                if (BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals("rctmod:trainer_card")) {
+                    inventory.setItem(slot, ItemStack.EMPTY);
+                }
+            }
+        }
     }
 
     /** Читає всіх тренерів RCT (з мода та датапаків), які підходять для бою 1 на 1. */
@@ -286,6 +349,7 @@ public class VillagerBattles implements ModInitializer {
 
     /** Раз на секунду: рівні над головами, супутники, лами крамаря. */
     private void sweep(MinecraftServer server) {
+        removeTrainerCards(server);
         if (templates.isEmpty()) return;
         for (ServerLevel level : server.getAllLevels()) {
             List<Entity> entities = new ArrayList<>();
