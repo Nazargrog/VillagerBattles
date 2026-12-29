@@ -3,6 +3,7 @@ package ua.villagerbattles;
 import com.cobblemon.mod.common.api.Priority;
 import com.cobblemon.mod.common.api.events.CobblemonEvents;
 import com.cobblemon.mod.common.battles.BattleRegistry;
+import com.cobblemon.mod.common.entity.pokemon.PokemonEntity;
 import com.cobblemon.mod.common.pokemon.Pokemon;
 import com.gitlab.srcmc.rctapi.api.RCTApi;
 import com.gitlab.srcmc.rctapi.api.battle.BattleFormat;
@@ -68,7 +69,7 @@ public class VillagerBattles implements ModInitializer {
     private static final long REST_TICKS = 24000;        // відпочинок після поразки: 1 доба Minecraft (20 хв)
     private static final int MAX_PET_HEIGHT = 15;        // найбільший зріст супутника, у дециметрах (15 = 1,5 м)
     private static final int BASE_MAX_LEVEL = 30;       // стеля рівнів без професії
-    private static final int[] PROFESSION_BONUS = {5, 6, 7, 8, 10};   // надбавка за рівень професії 1-4 (майстер нижче)
+    private static final int[] PROFESSION_BONUS = {5, 10, 15, 20, 25};   // +5 за кожен рівень професії 1-4 (майстер нижче)
     private static final int MASTER_MIN_LEVEL = 50, MASTER_MAX_LEVEL = 60;   // команда майстра
     private static final int SPECIAL_EVOLUTION_LEVEL = 35;   // з цього рівня еволюції за каменем, обміном чи дружбою
     private static final int TRADER_MIN_LEVEL = 30, TRADER_MAX_LEVEL = 50;   // команда крамаря
@@ -90,7 +91,8 @@ public class VillagerBattles implements ModInitializer {
 
     private record Template(JsonObject json, String companion, int level, boolean hasCamerupt, List<Set<String>> types) {}
     private record Fight(Mob mob, UUID battleId, String trainerId, ServerPlayer player, Vec3 spot, long started,
-                         Set<Pokemon> team, Set<Pokemon> down) {}   // для боїв CobbleAction
+                         Set<Pokemon> team, Set<Pokemon> down,
+                         Set<UUID> placed) {}   // placed: покемони селянина, вже поставлені перед ним   // для боїв CobbleAction
     private record PetCycle(boolean visible, long until) {}
     private record Species(Set<String> types, int height, JsonArray evolutions) {}
     private record Built(String key, JsonObject json, String companion, int level) {}
@@ -376,7 +378,7 @@ public class VillagerBattles implements ModInitializer {
         return cycle.visible();
     }
 
-    /** Кожен тік бою: селянин стоїть на місці й дивиться на гравця. */
+    /** Кожен тік бою: селянин стоїть на місці й дивиться то на свого покемона, то на покемона гравця. */
     private void hold(Fight fight) {
         Mob mob = fight.mob();
         if (mob.isSleeping()) mob.stopSleeping();
@@ -384,8 +386,43 @@ public class VillagerBattles implements ModInitializer {
         mob.getNavigation().stop();
         mob.setDeltaMovement(Vec3.ZERO);
         mob.teleportTo(fight.spot().x, fight.spot().y, fight.spot().z);
-        mob.lookAt(EntityAnchorArgument.Anchor.EYES, fight.player().getEyePosition());
+
+        PokemonEntity own = null, enemy = null;
+        for (PokemonEntity entity : mob.level().getEntitiesOfClass(PokemonEntity.class,
+                mob.getBoundingBox().inflate(24), e -> e.isAlive() && !e.getTags().contains(PET_TAG))) {
+            UUID owner = entity.getPokemon().getOwnerUUID();
+            if (fight.player().getUUID().equals(owner)) {
+                if (entity.getBattleId() != null || !fight.team().isEmpty()) enemy = closer(mob, enemy, entity);
+            } else if (fight.team().contains(entity.getPokemon())
+                    || owner == null && entity.getBattleId() != null) {
+                own = closer(mob, own, entity);
+            }
+        }
+        if (own != null && !fight.placed().contains(own.getUUID())) {
+            fight.placed().add(own.getUUID());
+            placeInFront(fight, own);
+        }
+
+        // кожні 2 секунди переводить погляд
+        boolean atOwn = (ticks - fight.started()) / 40 % 2 == 0;
+        Entity target = atOwn ? own : enemy;
+        if (target == null) target = atOwn ? enemy : own;
+        if (target == null) target = fight.player();
+        mob.lookAt(EntityAnchorArgument.Anchor.EYES, target.getEyePosition());
         mob.setYBodyRot(mob.getYRot());
+    }
+
+    private static PokemonEntity closer(Mob mob, PokemonEntity current, PokemonEntity other) {
+        return current == null || other.distanceToSqr(mob) < current.distanceToSqr(mob) ? other : current;
+    }
+
+    /** Ставить покемона між селянином і гравцем; якщо там стіна, лишає де був. */
+    private static void placeInFront(Fight fight, PokemonEntity pokemon) {
+        Vec3 way = fight.player().position().subtract(fight.spot()).multiply(1, 0, 1);
+        double distance = Math.min(2.5, way.length() / 2);
+        Vec3 target = fight.spot().add(way.normalize().scale(distance));
+        AABB moved = pokemon.getBoundingBox().move(target.subtract(pokemon.position()));
+        if (pokemon.level().noCollision(pokemon, moved)) pokemon.teleportTo(target.x, target.y, target.z);
     }
 
     private Template template(Mob mob) {
@@ -691,7 +728,7 @@ public class VillagerBattles implements ModInitializer {
             mob.addTag(FROZEN_TAG);
             mob.setNoAi(true);
             fights.put(mob.getUUID(), new Fight(mob, battleId, id, player, mob.position(), ticks,
-                    new HashSet<>(), new HashSet<>()));
+                    new HashSet<>(), new HashSet<>(), new HashSet<>()));
             LOG.info("Бій {} почався", battleId);
 
             // супутник селянина зникає на час бою; камерупт крамаря лишається
